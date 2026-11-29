@@ -1,0 +1,686 @@
+substitutions:
+  name: m5sticks3-jarvis
+  friendly_name: "StickS3 Jarvis"
+
+globals:
+  # Set once the M5PM1 audio rail and amplifier pin are configured
+  - id: pm1_amp_ready
+    type: bool
+    restore_value: no
+    initial_value: "false"
+  - id: va_screen_state
+    type: int
+    restore_value: no
+    initial_value: '0'
+  - id: last_heard
+    type: std::string
+    restore_value: no
+    initial_value: '" "'
+  - id: last_error
+    type: std::string
+    restore_value: no
+    initial_value: '" "'
+  - id: last_activity_ms
+    type: uint32_t
+    restore_value: no
+    initial_value: '0'
+  - id: display_asleep
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  on_boot:
+    # I2C starts at priority 1000; ES8311 starts around 600.
+    # 850 powers the M5PM1 audio rail before ES8311 initializes.
+    - priority: 850
+      then:
+        - lambda: |-
+            ESP_LOGI("sticks3_power", "Initialising M5PM1 audio power");
+
+            auto read_reg = [&](uint8_t reg, uint8_t &value) -> bool {
+              for (int i = 0; i < 3; i++) {
+                auto result = id(m5pm1).read_byte(reg);
+                if (result.has_value()) {
+                  value = result.value();
+                  return true;
+                }
+                esphome::delay(5);
+              }
+              return false;
+            };
+
+            auto write_reg = [&](uint8_t reg, uint8_t value) -> bool {
+              for (int i = 0; i < 3; i++) {
+                if (id(m5pm1).write_byte(reg, value)) {
+                  return true;
+                }
+                esphome::delay(5);
+              }
+              return false;
+            };
+
+            auto update_reg =
+                [&](uint8_t reg, uint8_t mask, bool set) -> bool {
+              uint8_t value;
+              if (!read_reg(reg, value)) {
+                ESP_LOGE("sticks3_power", "Unable to read M5PM1 register 0x%02X", reg);
+                return false;
+              }
+              if (set) {
+                value |= mask;
+              } else {
+                value &= ~mask;
+              }
+              if (!write_reg(reg, value)) {
+                ESP_LOGE("sticks3_power", "Unable to write M5PM1 register 0x%02X", reg);
+                return false;
+              }
+              return true;
+            };
+
+            uint8_t device_id = 0;
+            if (!read_reg(0x00, device_id)) {
+              ESP_LOGE("sticks3_power", "M5PM1 did not respond");
+              return;
+            }
+            ESP_LOGI("sticks3_power", "M5PM1 detected, ID=0x%02X", device_id);
+
+            // Disable M5PM1 I2C idle sleep & watchdog
+            write_reg(0x09, 0x00);
+            write_reg(0x0A, 0x00);
+
+            // PYG2 -> L3B power rail (ES8311)
+            if (!update_reg(0x16, 0x30, false)) return;
+            if (!update_reg(0x10, 0x04, true)) return;
+            if (!update_reg(0x13, 0x04, false)) return;
+            if (!update_reg(0x11, 0x04, true)) return;
+            ESP_LOGI("sticks3_power", "L3B enabled - powering ES8311");
+
+            esphome::delay(100);
+            auto codec = id(es8311_probe).read_byte(0x00);
+            if (codec.has_value()) {
+              ESP_LOGI("sticks3_power", "ES8311 responds at 0x18, REG00=0x%02X", codec.value());
+            } else {
+              ESP_LOGE("sticks3_power", "ES8311 did not respond after enabling L3B");
+            }
+
+            // PYG3 -> AW8737 speaker amplifier (leave OFF until after codec starts)
+            if (!update_reg(0x16, 0xC0, false)) return;
+            if (!update_reg(0x10, 0x08, true)) return;
+            if (!update_reg(0x13, 0x08, false)) return;
+            if (!update_reg(0x11, 0x08, false)) return;
+
+            id(pm1_amp_ready) = true;
+
+    - priority: 500
+      then:
+        - lambda: |-
+            if (!id(pm1_amp_ready)) {
+              ESP_LOGW("sticks3_power", "M5PM1 setup incomplete - speaker amp not enabled");
+              return;
+            }
+            for (int i = 0; i < 3; i++) {
+              auto value = id(m5pm1).read_byte(0x11);
+              if (value.has_value() && id(m5pm1).write_byte(0x11, value.value() | 0x08)) {
+                ESP_LOGI("sticks3_power", "Speaker amplifier enabled");
+                return;
+              }
+              esphome::delay(5);
+            }
+            ESP_LOGE("sticks3_power", "Unable to enable speaker amplifier");
+
+    - priority: -100
+      then:
+        - audio_dac.set_volume:
+            id: es8311_dac
+            volume: 80%
+        - lambda: |-
+            id(va_screen_state) = 0;
+        - script.execute: wake_display
+        - script.execute: ensure_wake_word
+
+esp32:
+  variant: esp32s3
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  id: ha_api
+  encryption:
+    key: !secret api_encryption_key
+  on_client_connected:
+    - script.execute: ensure_wake_word
+  on_client_disconnected:
+    - if:
+        condition:
+          and:
+            - not:
+                voice_assistant.connected:
+            - lambda: 'return id(va_screen_state) != 0;'
+        then:
+          - logger.log: "API disconnected mid-turn - recovering"
+          - script.stop: va_listen_timeout
+          - script.execute: recover_to_ready
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "StickS3 Jarvis Fallback"
+
+captive_portal:
+
+network:
+  tcp_send_buffer: 32kB
+
+# ---------------------------------------------------------
+# I2C: ES8311 codec (0x18) & M5PM1 PMIC (0x6E)
+# ---------------------------------------------------------
+i2c:
+  id: internal_i2c
+  sda: GPIO47
+  scl: GPIO48
+  frequency: 100kHz
+  scan: true
+
+i2c_device:
+  - id: m5pm1
+    i2c_id: internal_i2c
+    address: 0x6E
+  - id: es8311_probe
+    i2c_id: internal_i2c
+    address: 0x18
+
+psram:
+  mode: octal
+  speed: 80MHz
+  ignore_not_found: false
+
+# ---------------------------------------------------------
+# I2S AUDIO & ES8311 CODEC
+# ---------------------------------------------------------
+i2s_audio:
+  - id: i2s_input
+    i2s_lrclk_pin:
+      number: GPIO15
+      allow_other_uses: true
+    i2s_bclk_pin:
+      number: GPIO17
+      allow_other_uses: true
+    i2s_mclk_pin:
+      number: GPIO18
+      allow_other_uses: true
+
+  - id: i2s_output
+    i2s_lrclk_pin:
+      number: GPIO15
+      allow_other_uses: true
+    i2s_bclk_pin:
+      number: GPIO17
+      allow_other_uses: true
+    i2s_mclk_pin:
+      number: GPIO18
+      allow_other_uses: true
+
+audio_dac:
+  - platform: es8311
+    id: es8311_dac
+    address: 0x18
+    i2c_id: internal_i2c
+    use_mclk: true
+    use_microphone: false
+    sample_rate: 16000
+    bits_per_sample: 16bit
+
+microphone:
+  - platform: i2s_audio
+    id: sticks3_microphone
+    i2s_audio_id: i2s_input
+    i2s_din_pin: GPIO16
+    adc_type: external
+    pdm: false
+    i2s_mode: primary
+    sample_rate: 16000
+    bits_per_sample: 16bit
+    channel: left
+    mclk_multiple: 256
+
+speaker:
+  - platform: i2s_audio
+    id: sticks3_speaker
+    i2s_audio_id: i2s_output
+    i2s_dout_pin: GPIO14
+    dac_type: external
+    audio_dac: es8311_dac
+    i2s_mode: primary
+    sample_rate: 16000
+    bits_per_sample: 16bit
+    channel: left
+    buffer_duration: 1s
+    timeout: 3s
+
+# ---------------------------------------------------------
+# ON-DEVICE WAKE WORD (Hey Mycroft) + VOICE ASSISTANT
+# ---------------------------------------------------------
+micro_wake_word:
+  id: mww
+  microphone: sticks3_microphone
+  models:
+    - model: hey_mycroft
+  on_wake_word_detected:
+    - script.execute: wake_display
+    - if:
+        condition:
+          and:
+            - switch.is_off: microphone_mute
+            - switch.is_off: battery_saver
+            - not:
+                voice_assistant.is_running:
+            - voice_assistant.connected:
+        then:
+          - logger.log: "Wake word detected - starting Voice Assistant"
+          - voice_assistant.start:
+              wake_word: !lambda return wake_word;
+          - script.execute: va_listen_timeout
+        else:
+          - logger.log: "Wake word detected - VA unavailable or busy, re-arming"
+          - script.execute: ensure_wake_word
+
+voice_assistant:
+  id: va
+  microphone:
+    microphone: sticks3_microphone
+    gain_factor: 4
+  speaker: sticks3_speaker
+  micro_wake_word: mww
+  use_wake_word: false
+  noise_suppression_level: 2
+  auto_gain: 31dBFS
+
+  on_listening:
+    - lambda: |-
+        id(va_screen_state) = 1;
+    - script.execute: wake_display
+
+  on_stt_end:
+    - script.stop: va_listen_timeout
+    - lambda: |-
+        id(last_heard) = x;
+        id(va_screen_state) = 2;
+    - script.execute: wake_display
+
+  on_intent_start:
+    - lambda: |-
+        id(va_screen_state) = 3;
+    - script.execute: wake_display
+
+  on_tts_start:
+    - lambda: |-
+        id(va_screen_state) = 4;
+    - script.execute: wake_display
+
+  on_error:
+    - script.stop: va_listen_timeout
+    - lambda: |-
+        id(last_error) = code;
+        id(va_screen_state) = 5;
+    - script.execute: wake_display
+    - script.execute: recover_to_ready
+
+  on_end:
+    - script.stop: va_listen_timeout
+    - script.stop: recover_to_ready
+    - wait_until:
+        condition:
+          and:
+            - not:
+                voice_assistant.is_running:
+            - speaker.is_stopped: sticks3_speaker
+        timeout: 30s
+    - delay: 1500ms
+    - if:
+        condition:
+          and:
+            - not:
+                voice_assistant.is_running:
+            - speaker.is_stopped: sticks3_speaker
+        then:
+          - lambda: |-
+              id(va_screen_state) = 0;
+          - script.execute: wake_display
+    - script.execute: ensure_wake_word
+
+  on_client_disconnected:
+    - if:
+        condition:
+          lambda: 'return id(va_screen_state) != 0;'
+        then:
+          - logger.log: "Voice Assistant client disconnected mid-turn - recovering"
+          - script.stop: va_listen_timeout
+          - script.execute: wake_display
+          - script.execute: recover_to_ready
+
+# ---------------------------------------------------------
+# BUTTONS: GPIO11 (PTT backup) & GPIO12 (Battery Saver toggle)
+# ---------------------------------------------------------
+binary_sensor:
+  - platform: gpio
+    id: push_to_talk
+    name: "Push to Talk"
+    pin:
+      number: GPIO11
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on: 20ms
+      - delayed_off: 20ms
+    on_press:
+      - script.execute: wake_display
+      - if:
+          condition:
+            switch.is_on: microphone_mute
+          then:
+            - logger.log: "Microphone muted - PTT ignored"
+          else:
+            - if:
+                condition:
+                  voice_assistant.is_running:
+                then:
+                  - logger.log: "VA busy - stopping current session"
+                  - voice_assistant.stop:
+                  - script.execute: recover_to_ready
+                else:
+                  - micro_wake_word.stop: { id: mww }
+                  - wait_until:
+                      condition:
+                        and:
+                          - not:
+                              voice_assistant.is_running:
+                          - speaker.is_stopped: sticks3_speaker
+                          - not:
+                              micro_wake_word.is_running: { id: mww }
+                      timeout: 6s
+                  - if:
+                      condition:
+                        and:
+                          - not:
+                              voice_assistant.is_running:
+                          - speaker.is_stopped: sticks3_speaker
+                          - not:
+                              micro_wake_word.is_running: { id: mww }
+                          - switch.is_off: microphone_mute
+                          - voice_assistant.connected:
+                      then:
+                        - logger.log: "PTT pressed - starting fresh session"
+                        - voice_assistant.start:
+                            silence_detection: true
+                        - script.execute: va_listen_timeout
+                      else:
+                        - logger.log: "PTT start skipped - busy, muted, or disconnected"
+                        - script.execute: ensure_wake_word
+
+  - platform: gpio
+    id: battery_saver_button
+    name: "Botón Ahorro Batería"
+    pin:
+      number: GPIO12
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      - delayed_on: 20ms
+      - delayed_off: 20ms
+    on_press:
+      - switch.toggle: battery_saver
+
+script:
+  - id: wake_display
+    mode: single
+    then:
+      - lambda: |-
+          id(last_activity_ms) = esphome::millis();
+          id(display_asleep) = false;
+      - if:
+          condition:
+            light.is_off: lcd_backlight
+          then:
+            - light.turn_on: lcd_backlight
+      - component.update: sticks3_display
+
+  - id: ensure_wake_word
+    mode: restart
+    then:
+      - wait_until:
+          condition:
+            and:
+              - not:
+                  voice_assistant.is_running:
+              - speaker.is_stopped: sticks3_speaker
+          timeout: 30s
+      - if:
+          condition:
+            and:
+              - not:
+                  voice_assistant.is_running:
+              - speaker.is_stopped: sticks3_speaker
+          then:
+            - if:
+                condition:
+                  or:
+                    - switch.is_on: battery_saver
+                    - switch.is_on: microphone_mute
+                then:
+                  - micro_wake_word.stop: { id: mww }
+                else:
+                  - wait_until:
+                      condition:
+                        not:
+                          micro_wake_word.is_running: { id: mww }
+                      timeout: 5s
+                  - if:
+                      condition:
+                        and:
+                          - switch.is_off: battery_saver
+                          - switch.is_off: microphone_mute
+                          - not:
+                              voice_assistant.is_running:
+                          - speaker.is_stopped: sticks3_speaker
+                          - not:
+                              micro_wake_word.is_running: { id: mww }
+                      then:
+                        - micro_wake_word.start: { id: mww }
+
+  - id: recover_to_ready
+    mode: restart
+    then:
+      - wait_until:
+          condition:
+            and:
+              - not:
+                  voice_assistant.is_running:
+              - speaker.is_stopped: sticks3_speaker
+          timeout: 30s
+      - delay: 1500ms
+      - if:
+          condition:
+            and:
+              - not:
+                  voice_assistant.is_running:
+              - speaker.is_stopped: sticks3_speaker
+          then:
+            - lambda: |-
+                id(va_screen_state) = 0;
+            - script.execute: wake_display
+            - script.execute: ensure_wake_word
+
+  - id: va_listen_timeout
+    mode: restart
+    then:
+      - delay: 8s
+      - if:
+          condition:
+            voice_assistant.is_running:
+          then:
+            - logger.log: "Voice listening timeout - resetting"
+            - voice_assistant.stop:
+            - lambda: |-
+                id(last_error) = "timeout";
+                id(va_screen_state) = 5;
+            - script.execute: wake_display
+            - script.execute: recover_to_ready
+
+# ---------------------------------------------------------
+# SWITCHES: MUTE & BATTERY SAVER (disables wake word for PTT-only)
+# ---------------------------------------------------------
+switch:
+  - platform: template
+    id: microphone_mute
+    name: "Silenciar Micrófono"
+    icon: mdi:microphone-off
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - voice_assistant.stop:
+      - micro_wake_word.stop: { id: mww }
+      - script.execute: wake_display
+    on_turn_off:
+      - script.execute: wake_display
+      - script.execute: ensure_wake_word
+
+  - platform: template
+    id: battery_saver
+    name: "Modo Ahorro Batería"
+    icon: mdi:battery-heart-variant
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    on_turn_on:
+      - micro_wake_word.stop: { id: mww }
+      - script.execute: wake_display
+    on_turn_off:
+      - script.execute: wake_display
+      - script.execute: ensure_wake_word
+
+# ---------------------------------------------------------
+# DISPLAY: 1.14" ST7789P3 (135x240)
+# ---------------------------------------------------------
+spi:
+  id: display_spi
+  clk_pin: GPIO40
+  mosi_pin: GPIO39
+
+output:
+  - platform: gpio
+    id: lcd_backlight_output
+    pin: GPIO38
+
+light:
+  - platform: binary
+    id: lcd_backlight
+    output: lcd_backlight_output
+    restore_mode: ALWAYS_ON
+
+font:
+  - file: "gfonts://Roboto"
+    id: font_small
+    size: 16
+    glyphsets:
+      - GF_Latin_Kernel
+    glyphs: "áéíóúüñÁÉÍÓÚÜÑ¿¡"
+  - file: "gfonts://Roboto"
+    id: font_large
+    size: 26
+
+display:
+  - platform: mipi_spi
+    id: sticks3_display
+    model: ST7789V
+    spi_id: display_spi
+    cs_pin: GPIO41
+    dc_pin: GPIO45
+    reset_pin: GPIO21
+    data_rate: 20MHz
+    dimensions:
+      width: 135
+      height: 240
+      offset_width: 52
+      offset_height: 40
+    rotation: 90
+    update_interval: never
+    invert_colors: true
+    lambda: |-
+      if (id(display_asleep)) {
+        it.fill(Color(0, 0, 0));
+        return;
+      }
+
+      it.fill(Color(0, 0, 0));
+
+      switch (id(va_screen_state)) {
+        case 0:
+          // Ready
+          if (id(battery_saver).state) {
+            it.filled_circle(120, 35, 16, Color(230, 160, 0));
+            it.printf(120, 62, id(font_large), TextAlign::TOP_CENTER, "LISTO");
+            it.printf(120, 98, id(font_small), TextAlign::TOP_CENTER, "AHORRO: SOLO BTN");
+          } else {
+            it.filled_circle(120, 35, 16, Color(0, 200, 100));
+            it.printf(120, 62, id(font_large), TextAlign::TOP_CENTER, "LISTO");
+            it.printf(120, 98, id(font_small), TextAlign::TOP_CENTER, "Hey Mycroft / BTN");
+          }
+          break;
+        case 1:
+          it.filled_circle(120, 35, 16, Color(0, 140, 255));
+          it.printf(120, 62, id(font_large), TextAlign::TOP_CENTER, "ESCUCHANDO...");
+          break;
+        case 2:
+          it.filled_circle(120, 35, 16, Color(0, 200, 220));
+          it.printf(120, 62, id(font_large), TextAlign::TOP_CENTER, "ENTENDIDO");
+          it.printf(120, 100, id(font_small), TextAlign::TOP_CENTER, "%s", id(last_heard).c_str());
+          break;
+        case 3:
+          it.filled_circle(120, 35, 16, Color(180, 90, 255));
+          it.printf(120, 62, id(font_large), TextAlign::TOP_CENTER, "PENSANDO...");
+          break;
+        case 4:
+          it.filled_circle(120, 35, 16, Color(0, 220, 140));
+          it.printf(120, 62, id(font_large), TextAlign::TOP_CENTER, "HABLANDO...");
+          break;
+        case 5:
+          it.filled_circle(120, 35, 16, Color(230, 30, 30));
+          it.printf(120, 62, id(font_large), TextAlign::TOP_CENTER, "ERROR");
+          it.printf(120, 100, id(font_small), TextAlign::TOP_CENTER, "%s", id(last_error).c_str());
+          break;
+      }
+
+# ---------------------------------------------------------
+# AUTO SLEEP: turn off display after 30s of inactivity
+# ---------------------------------------------------------
+interval:
+  - interval: 5s
+    then:
+      - if:
+          condition:
+            and:
+              - light.is_on: lcd_backlight
+              - not:
+                  voice_assistant.is_running:
+              - lambda: 'return !id(display_asleep) && id(va_screen_state) == 0 && (esphome::millis() - id(last_activity_ms)) >= 30000;'
+          then:
+            - lambda: |-
+                id(display_asleep) = true;
+            - component.update: sticks3_display
+            - light.turn_off: lcd_backlight
+            - logger.log: "Pantalla apagada por inactividad"
