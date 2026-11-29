@@ -66,9 +66,19 @@ Create `secrets.yaml` in this directory (gitignored; never commit real credentia
 ```yaml
 wifi_ssid: "YOUR_WIFI_SSID"
 wifi_password: "YOUR_WIFI_PASSWORD"
+wifi_ap_password: "YOUR_UNIQUE_FALLBACK_AP_PASSWORD"
 api_encryption_key: "YOUR_BASE64_32_BYTE_ENCRYPTION_KEY"
-ota_password: "YOUR_OTA_PASSWORD"
 ```
+
+Use a unique fallback AP password of 8–63 characters. OTA updates use the
+same encryption key as the ESPHome API. Keep the key private and backed up.
+
+For an existing device that still uses password-only OTA, follow the
+[ESPHome OTA encryption migration instructions](https://esphome.io/components/ota/esphome/#enabling-encryption-on-an-existing-device).
+Keep its existing `ota_password` in `secrets.yaml` during migration. Verify
+the device offers encryption before requiring it, or use the documented
+one-install `allow_plaintext_upload` migration and remove that option and the
+old password afterward. Serial flashing is a recovery option if needed.
 
 ### Home Assistant Integration
 - Target pipeline in HA: **`Jarvis`** (`preferred_pipeline`, wake word `hey_mycroft`).

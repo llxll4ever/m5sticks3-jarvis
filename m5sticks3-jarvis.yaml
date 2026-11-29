@@ -170,13 +170,14 @@ api:
 
 ota:
   - platform: esphome
-    password: !secret ota_password
+    encryption:
 
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
   ap:
     ssid: "StickS3 Jarvis Fallback"
+    password: !secret wifi_ap_password
 
 captive_portal:
 
